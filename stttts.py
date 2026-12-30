@@ -1,7 +1,7 @@
 import subprocess
 
 
-MIC_DEVICE = "plughw:2,0"
+MIC_DEVICE = "plughw:1,0"
 AUDIO_FILE = "src/audio/input.wav"
 WHISPER_PATH = "whisper.cpp/build-cpu/bin/whisper-cli"
 WHISPER_MODEL = "whisper.cpp/models/ggml-base.bin"
