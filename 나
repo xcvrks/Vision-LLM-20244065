@@ -1,0 +1,156 @@
+import base64
+import subprocess
+import traceback
+import cv2
+import numpy as np
+from llama_cpp import Llama
+from llama_cpp.llama_chat_format import Gemma4ChatHandler
+
+# ---------- 경로 ----------
+MODEL_PATH = "src/models/Gemma4/google_gemma-4-E2B-it-Q4_K_M.gguf"
+MMPROJ_PATH = "src/models/Gemma4/mmproj-google_gemma-4-E2B-it-f16.gguf"
+NAME_PATH = "src/images/med_name.jpg"
+CAUTION_PATH = "src/images/med_caution.jpg"
+DOSE_PATH = "src/images/med_dose.jpg"
+
+PIPER_PYTHON = ".piper_venv/bin/python"
+PIPER_MODEL = "src/models/Piper/ko_KR-kss-medium.onnx"
+OUTPUT_FILE = "src/audio/response.wav"
+
+# ---------- 프롬프트 ----------
+NAME_PROMPT = """약 봉투의 약 목록 사진입니다.
+굵은 글씨로 적힌 약 이름만 위에서부터 차례대로 읽으세요.
+괄호 안의 효능, 색깔과 모양 설명, 보관 방법은 읽지 마세요.
+아래 예시처럼 한 문장으로만 답하세요.
+예시: 이 봉투에는 타이레놀, 가스모틴이 들어 있습니다."""
+
+CAUTION_PROMPT = """약 봉투의 주의사항 칸 사진입니다.
+그림 아래에 작은 글씨로 적힌 주의사항을 모두 읽으세요.
+같은 말이 여러 번 나오면 한 번만 말하세요.
+아래 예시처럼 한 문장으로만 답하세요.
+예시: 주의하실 점은 식사 주의, 음주 주의입니다."""
+
+DOSE_PROMPT = """약 봉투의 복용법 칸 사진입니다.
+아침, 점심, 저녁, 취침전 중에서 손으로 V 체크된 것을 고르세요.
+식전, 식후 중에서 체크된 것을 고르세요.
+손글씨로 적힌 몇 분인지 숫자를 읽으세요.
+아래 예시처럼 한 문장으로만 답하세요.
+예시: 점심 식전 10분에 한 봉지씩 드시면 됩니다."""
+
+# ---------- 카메라 (모델보다 먼저 열기) ----------
+pipeline = (
+    "nvarguscamerasrc sensor-id=0 ! "
+    "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
+    "nvvidconv ! video/x-raw, format=BGRx ! "
+    "videoconvert ! video/x-raw, format=BGR ! appsink"
+)
+cap = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
+
+# ---------- 모델 ----------
+chat_handler = Gemma4ChatHandler(clip_model_path=MMPROJ_PATH)
+llm = Llama(
+    model_path=MODEL_PATH,
+    chat_handler=chat_handler,
+    n_gpu_layers=-1,
+    n_ctx=2048,
+    n_batch=256,
+    n_ubatch=256,
+    verbose=False,
+)
+
+# ---------- TTS ----------
+def text_to_speech(text):
+    for ch in ["*", "#", "-", "•"]:
+        text = text.replace(ch, "")
+    subprocess.run([PIPER_PYTHON, "-m", "piper", "-m", PIPER_MODEL,
+                    "-f", OUTPUT_FILE, "--", text], check=True)
+    subprocess.run(["paplay", OUTPUT_FILE], check=True)
+
+# ---------- 비전 ----------
+def ask_vision(image_path, prompt):
+    with open(image_path, "rb") as f:
+        img = base64.b64encode(f.read()).decode()
+    response = llm.create_chat_completion(
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img}"}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+        max_tokens=150,
+    )
+    return response["choices"][0]["message"]["content"].strip()
+
+# ---------- 엣지로 봉투 잘라내기 ----------
+def crop_bag(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 50, 150)
+    edges = cv2.dilate(edges, np.ones((5, 5), np.uint8))
+
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return frame
+
+    biggest = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(biggest)
+    if w * h < frame.shape[0] * frame.shape[1] * 0.1:
+        return frame
+    return frame[y:y + h, x:x + w]
+
+# 봉투에서 비율로 한 부분 잘라내기 (y1, y2, x1, x2는 0~1)
+def cut(bag, y1, y2, x1, x2):
+    h, w = bag.shape[:2]
+    return bag[int(h * y1):int(h * y2), int(w * x1):int(w * x2)]
+
+# 대비 높이고 선명하게 해서 크게 저장
+def save_sharp(img, path, width=1000):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    gray = clahe.apply(gray)
+    blur = cv2.GaussianBlur(gray, (0, 0), 3)
+    sharp = cv2.addWeighted(gray, 1.5, blur, -0.5, 0)
+    scale = width / sharp.shape[1]
+    sharp = cv2.resize(sharp, None, fx=scale, fy=scale)
+    cv2.imwrite(path, sharp)
+
+# ---------- 메인 ----------
+text_to_speech("약 봉투를 카메라에 비추고 스페이스바를 눌러 주세요.")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("카메라 프레임을 못 받았어요")
+        break
+
+    cv2.imshow("Medicine Helper", frame)
+    key = cv2.waitKey(1) & 0xFF
+
+    if key == ord(' '):
+        try:
+            text_to_speech("읽고 있어요. 잠시만 기다려 주세요.")
+
+            bag = crop_bag(frame)
+            save_sharp(cut(bag, 0.18, 0.55, 0.10, 0.65), NAME_PATH)      # 약 목록
+            save_sharp(cut(bag, 0.18, 0.55, 0.80, 1.00), CAUTION_PATH)   # 주의사항 칸
+            save_sharp(cut(bag, 0.82, 1.00, 0.10, 0.95), DOSE_PATH)      # 복용법 칸
+
+            names = ask_vision(NAME_PATH, NAME_PROMPT)
+            dose = ask_vision(DOSE_PATH, DOSE_PROMPT)
+            caution = ask_vision(CAUTION_PATH, CAUTION_PROMPT)
+
+            answer = (f"{names} {dose} 중요한 주의사항입니다. {caution} "
+                      f"다시 한 번 말씀드립니다. {caution} "
+                      "정확한 복용법은 꼭 약사님께 확인하세요.")
+            print(answer)
+            text_to_speech(answer)
+        except Exception:
+            traceback.print_exc()
+
+    elif key == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+llm.close()
