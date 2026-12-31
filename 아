@@ -1,0 +1,134 @@
+import base64
+import subprocess
+import traceback
+import cv2
+import numpy as np
+from llama_cpp import Llama
+from llama_cpp.llama_chat_format import Gemma4ChatHandler
+
+# ---------- 경로 ----------
+MODEL_PATH = "src/models/Gemma4/google_gemma-4-E2B-it-Q4_K_M.gguf"
+MMPROJ_PATH = "src/models/Gemma4/mmproj-google_gemma-4-E2B-it-f16.gguf"
+TOP_PATH = "src/images/med_top.jpg"
+BOTTOM_PATH = "src/images/med_bottom.jpg"
+
+PIPER_PYTHON = ".piper_venv/bin/python"
+PIPER_MODEL = "src/models/Piper/ko_KR-kss-medium.onnx"
+OUTPUT_FILE = "src/audio/response.wav"
+
+# ---------- 프롬프트 ----------
+TOP_PROMPT = """이 사진은 약 봉투의 윗부분입니다. 한 봉지에 든 약을 한 번에 모두 먹습니다.
+아래 형식으로 딱 두 문장만 답하세요.
+이 봉투에는 (약 이름), (약 이름)이 들어 있습니다.
+(아침, 점심, 저녁 중 해당하는 때)에 (식전/식후) (몇 분)에 한 봉지씩 드시면 됩니다.
+별표, 기호, 번호는 쓰지 말고, 보이지 않는 내용은 추측하지 마세요."""
+
+BOTTOM_PROMPT = """이 사진은 약 봉투의 아랫부분입니다.
+여기에 적힌 주의사항 문장을 그대로 읽어서
+'주의하실 점은 (주의사항)입니다.' 형식으로 한 문장만 답하세요.
+주의사항이 없으면 '주의사항은 적혀 있지 않습니다.'라고 답하세요.
+별표, 기호는 쓰지 말고, 보이지 않는 내용은 추측하지 마세요."""
+
+# ---------- 카메라 (모델보다 먼저 열기) ----------
+pipeline = (
+    "nvarguscamerasrc sensor-id=0 ! "
+    "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
+    "nvvidconv ! video/x-raw, format=BGRx ! "
+    "videoconvert ! video/x-raw, format=BGR ! appsink"
+)
+cap = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
+
+# ---------- 모델 ----------
+chat_handler = Gemma4ChatHandler(clip_model_path=MMPROJ_PATH)
+llm = Llama(
+    model_path=MODEL_PATH,
+    chat_handler=chat_handler,
+    n_gpu_layers=-1,
+    n_ctx=2048,
+    n_batch=256,
+    n_ubatch=256,
+    verbose=False,
+)
+
+# ---------- TTS ----------
+def text_to_speech(text):
+    for ch in ["*", "#", "-", "•"]:
+        text = text.replace(ch, "")
+    subprocess.run([PIPER_PYTHON, "-m", "piper", "-m", PIPER_MODEL,
+                    "-f", OUTPUT_FILE, "--", text], check=True)
+    subprocess.run(["paplay", OUTPUT_FILE], check=True)
+
+# ---------- 비전 ----------
+def ask_vision(image_path, prompt):
+    with open(image_path, "rb") as f:
+        img = base64.b64encode(f.read()).decode()
+    response = llm.create_chat_completion(
+        messages=[{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img}"}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+        max_tokens=200,
+    )
+    return response["choices"][0]["message"]["content"].strip()
+
+# ---------- 엣지로 봉투 잘라내기 ----------
+def crop_bag(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(blur, 50, 150)
+    edges = cv2.dilate(edges, np.ones((5, 5), np.uint8))
+
+    contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return frame
+
+    biggest = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(biggest)
+    if w * h < frame.shape[0] * frame.shape[1] * 0.1:
+        return frame
+    return frame[y:y + h, x:x + w]
+
+def save_big(img, path):
+    scale = 800 / img.shape[1]
+    img = cv2.resize(img, None, fx=scale, fy=scale)
+    cv2.imwrite(path, img)
+
+# ---------- 메인 ----------
+text_to_speech("약 봉투를 카메라에 비추고 스페이스바를 눌러 주세요.")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("카메라 프레임을 못 받았어요")
+        break
+
+    cv2.imshow("Medicine Helper", frame)
+    key = cv2.waitKey(1) & 0xFF
+
+    if key == ord(' '):
+        try:
+            text_to_speech("읽고 있어요. 잠시만 기다려 주세요.")
+
+            bag = crop_bag(frame)
+            h = bag.shape[0]
+            save_big(bag[:int(h * 0.7)], TOP_PATH)
+            save_big(bag[int(h * 0.6):], BOTTOM_PATH)
+
+            top = ask_vision(TOP_PATH, TOP_PROMPT)
+            caution = ask_vision(BOTTOM_PATH, BOTTOM_PROMPT)
+
+            answer = f"{top} {caution} 정확한 복용법은 꼭 약사님께 확인하세요."
+            print(answer)
+            text_to_speech(answer)
+        except Exception:
+            traceback.print_exc()
+
+    elif key == ord('q'):
+        break
+
+cap.release()
+cv2.destroyAllWindows()
+llm.close()
